@@ -1,0 +1,138 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/* =========================
+   ENUMS
+========================= */
+
+enum SubscriptionCycle {
+  WEEKLY
+  MONTHLY
+  QUARTERLY
+  YEARLY
+}
+
+enum SubscriptionStatus {
+  ACTIVE
+  PAUSED
+  CANCELED
+  TRIAL
+}
+
+enum InsightType {
+  SAVE_MONEY
+  RARELY_USED
+  PRICE_INCREASE
+  DUPLICATE_SERVICE
+}
+
+enum NotificationType {
+  RENEWAL_REMINDER
+  MONTHLY_DIGEST
+  INSIGHT_ALERT
+}
+
+enum UserRole {
+  USER
+  ADMIN
+}
+
+/* =========================
+   USER & AUTH
+========================= */
+
+model User {
+  id            String   @id @default(uuid())
+  email         String   @unique
+  passwordHash String
+  fullName      String?
+  role          UserRole @default(USER)
+
+  subscriptions Subscription[]
+  notifications Notification[]
+  insights      AIInsight[]
+
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}
+
+/* =========================
+   SUBSCRIPTIONS
+========================= */
+
+model Subscription {
+  id             String              @id @default(uuid())
+  userId         String
+  name           String
+  category       String?
+  price          Float
+  currency       String              @default("USD")
+  cycle          SubscriptionCycle
+  renewalDate    DateTime
+  status         SubscriptionStatus  @default(ACTIVE)
+  notes          String?
+
+  user           User                @relation(fields: [userId], references: [id])
+  insights       AIInsight[]
+  notifications Notification[]
+
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}
+
+/* =========================
+   AI INSIGHTS (Explainable Only)
+========================= */
+
+model AIInsight {
+  id              String      @id @default(uuid())
+  userId          String
+  subscriptionId  String?
+  type            InsightType
+  title           String
+  explanation     String
+  suggestedAction String?
+  confidenceScore Float?
+
+  user            User        @relation(fields: [userId], references: [id])
+  subscription    Subscription? @relation(fields: [subscriptionId], references: [id])
+
+  createdAt       DateTime @default(now())
+}
+
+/* =========================
+   NOTIFICATIONS
+========================= */
+
+model Notification {
+  id              String           @id @default(uuid())
+  userId          String
+  subscriptionId  String?
+  type            NotificationType
+  title           String
+  message         String
+  scheduledFor    DateTime
+  sent            Boolean          @default(false)
+
+  user            User             @relation(fields: [userId], references: [id])
+  subscription    Subscription?    @relation(fields: [subscriptionId], references: [id])
+
+  createdAt       DateTime @default(now())
+}
+
+/* =========================
+   ADMIN ANALYTICS (MINIMAL)
+========================= */
+
+model AdminMetric {
+  id          String   @id @default(uuid())
+  key         String
+  value       Float
+  recordedAt  DateTime @default(now())
+}

@@ -1,0 +1,839 @@
+import catchAsync from "../utils/catchAsync";
+import AppError from "../utils/appError";
+import bcrypt from "bcryptjs";
+import jwt from "jsonwebtoken";
+import { randomPassword } from "../utils/helpers";
+import { Email } from "../utils/email";
+import { generateEmployeeId } from "../utils/generateCode";
+import {
+  extractQueryParams,
+  buildQueryOptions,
+  buildPaginationMeta,
+} from "../utils/buildQueryOptions";
+import { sendNotificationToUserSafe } from "../utils/notification";
+import {
+  generateOTP,
+  validateOTPFormat,
+  isOTPValid,
+  incrementOTPAttempts,
+  setupOTPCleanup,
+  storeOTP,
+  markOTPAsUsed,
+} from "../utils/otpUtils";
+import { validatePasswordStrength } from "../utils/passwordUtils";
+
+import prisma from "../utils/prisma";
+
+// Set up OTP cleanup on module load
+setupOTPCleanup();
+
+const registerUser = catchAsync(async (req, res, next) => {
+  const { email, name, role, notes } = req.body;
+
+  // Check if user already exists
+  const userCount = await prisma.user.count();
+  let createdBy = null;
+  if (userCount > 0) {
+    if (!req.user || !req.user.id) {
+      return next(new AppError("Authentication required", 401));
+    }
+    createdBy = req.user.id;
+  }
+
+  if (!email || !name || !role) {
+    return next(new AppError("Email, name, and role are required", 400));
+  }
+
+  // Check if user already exists by email
+  const existingUser = await prisma.user.findFirst({
+    where: { email },
+  });
+
+  if (existingUser) {
+    return next(new AppError("User with this email already exists", 400));
+  }
+
+  // Generate employee ID automatically
+  const employeeId = await generateEmployeeId(role);
+
+  // Generate random password
+  const generatedPassword = randomPassword(10);
+  console.log(`Generated password for ${email}:`, generatedPassword);
+
+  // Hash password
+  const hashedPassword = await bcrypt.hash(generatedPassword, 12);
+
+  const user = await prisma.user.create({
+    data: {
+      email,
+      password: hashedPassword,
+      name,
+      employeeId,
+      role,
+      createdBy,
+      ...(notes && { notes }),
+    },
+    select: {
+      id: true,
+      email: true,
+      name: true,
+      employeeId: true,
+      role: true,
+      isActive: true,
+      createdAt: true,
+      notes: true,
+    },
+  });
+
+  // Send welcome email
+  try {
+    const emailer = new Email();
+    await emailer.send({
+      to: email,
+      subject: "Welcome to the Application",
+      template: "welcome-email",
+      data: { name, email, password: generatedPassword, employeeId },
+    });
+  } catch (err) {
+    console.error("Failed to send welcome email:", err);
+  }
+
+  res.status(201).json({
+    message: "User registered successfully",
+    user,
+  });
+  await sendNotificationToUserSafe({
+    userId: user.id,
+    title: "Welcome!",
+    body: `Your account has been created. Employee ID: ${user.employeeId}`,
+  });
+});
+
+const loginUser = catchAsync(async (req, res, next) => {
+  const { email, password } = req.body;
+
+  if (!email || !password) {
+    return next(new AppError("Email and password are required", 400));
+  }
+
+  // Find user by email
+  const user = await prisma.user.findUnique({
+    where: { email },
+    select: {
+      id: true,
+      email: true,
+      password: true,
+      name: true,
+      employeeId: true,
+      role: true,
+      isActive: true,
+      isDeleted: true,
+    },
+  });
+
+  if (!user) {
+    return next(new AppError("Invalid email or password", 401));
+  }
+
+  if (user.isDeleted) {
+    return next(new AppError("User account has been deleted", 401));
+  }
+
+  if (!user.isActive) {
+    return next(new AppError("User account is inactive", 401));
+  }
+
+  // Check password
+  const isPasswordValid = await bcrypt.compare(password, user.password);
+  if (!isPasswordValid) {
+    return next(new AppError("Invalid email or password", 401));
+  }
+
+  // Generate JWT token
+  const token = jwt.sign(
+    { userId: user.id },
+    process.env.JWT_SECRET as string,
+    { expiresIn: "90d" }
+  );
+
+  // Remove password from response
+  const { password: _, ...userWithoutPassword } = user;
+
+  const sessionData = {
+    token,
+    user: userWithoutPassword,
+  };
+
+  res.json({
+    message: "Login successful",
+    ...sessionData,
+  });
+});
+
+const changePassword = catchAsync(async (req, res, next) => {
+  const { currentPassword, newPassword } = req.body;
+  const userId = req.user.id; // Assuming the user is authenticated, and req.user is set
+
+  // Find the user from the database
+  const user = await prisma.user.findUnique({ where: { id: userId } });
+
+  // If the user does not exist
+  if (!user) {
+    return next(new AppError("User not found", 404));
+  }
+
+  // Compare the current password with the stored password
+  const isPasswordValid = await bcrypt.compare(currentPassword, user.password);
+  if (!isPasswordValid) {
+    return res.status(401).json({ error: "Incorrect current password" });
+  }
+
+  // Validate new password strength
+  const passwordValidation = validatePasswordStrength(newPassword);
+  if (!passwordValidation.isValid) {
+    return next(
+      new AppError(
+        `Password validation failed: ${passwordValidation.errors.join(", ")}`,
+        400
+      )
+    );
+  }
+
+  // Hash the new password
+  const hashedNewPassword = await bcrypt.hash(newPassword, 12);
+
+  // Update the user's password in the database
+  await prisma.user.update({
+    where: { id: userId },
+    data: {
+      password: hashedNewPassword,
+      updatedAt: new Date(),
+    },
+  });
+
+  // Respond with a success message
+  return res.status(200).json({ message: "Password updated successfully" });
+});
+
+const getUsers = catchAsync(async (req, res) => {
+  const user = req.user;
+
+  // Extract query parameters
+  const filterOptions = extractQueryParams(req);
+
+  // Define searchable fields for users
+  const searchableFields = ["name", "email", "employeeId"];
+
+  // Build default filters
+  const defaultFilters = { isDeleted: false };
+
+  // Simple role-based filtering
+  let userFilter: { isDeleted: boolean; id?: { in: string[] } } = {
+    ...defaultFilters,
+  };
+
+  if (user.role === "ADMIN") {
+    // Admin can see all users
+  } else if (user.role === "MANAGER") {
+    // Manager can see all users (customize as needed)
+  } else {
+    // Regular users can only see themselves
+    userFilter.id = { in: [user.id] };
+  }
+
+  // Build query options
+  const queryOptions = buildQueryOptions(
+    filterOptions,
+    userFilter,
+    searchableFields
+  );
+
+  // Get total count for pagination
+  const total = await prisma.user.count({
+    where: queryOptions.where,
+  });
+
+  // Get users with pagination
+  const users = await prisma.user.findMany({
+    ...queryOptions,
+    select: {
+      id: true,
+      email: true,
+      name: true,
+      employeeId: true,
+      role: true,
+      isActive: true,
+      createdAt: true,
+      updatedAt: true,
+      creator: {
+        select: {
+          id: true,
+          name: true,
+          email: true,
+        },
+      },
+    },
+  });
+
+  // Calculate user analytics by role using a simpler approach
+  const usersByRole: { [key: string]: any[] } = {};
+  const roleBreakdown: { [key: string]: number } = {};
+
+  users.forEach((user) => {
+    const role = user.role;
+    const roleKey = typeof role === "string" ? role : String(role);
+    if (!usersByRole[roleKey]) {
+      usersByRole[roleKey] = [];
+    }
+    usersByRole[roleKey].push(user);
+  });
+
+  // Calculate role breakdown
+  Object.keys(usersByRole).forEach((role) => {
+    roleBreakdown[role] = usersByRole[role].length;
+  });
+
+  // Build pagination metadata
+  const paginationMeta = buildPaginationMeta(
+    total,
+    filterOptions.page || 1,
+    filterOptions.limit || 50
+  );
+
+  return res.json({
+    message: "Users retrieved successfully",
+    users,
+    userAnalytics: {
+      totalUsers: total,
+      usersByRole,
+      roleBreakdown,
+    },
+    ...paginationMeta,
+  });
+});
+
+const getUserById = catchAsync(async (req, res, next) => {
+  const { id } = req.params;
+
+  const user = await prisma.user.findUnique({
+    where: { id },
+    select: {
+      id: true,
+      email: true,
+      name: true,
+      employeeId: true,
+      role: true,
+      isActive: true,
+      createdAt: true,
+      updatedAt: true,
+      creator: {
+        select: {
+          id: true,
+          name: true,
+          email: true,
+        },
+      },
+      createdUsers: {
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          role: true,
+        },
+      },
+    },
+  });
+
+  if (!user) {
+    return next(new AppError("User not found", 404));
+  }
+
+  res.json({
+    message: "User retrieved successfully",
+    user,
+  });
+});
+
+const updateUser = catchAsync(async (req, res, next) => {
+  const { id } = req.params;
+  const updates = { ...req.body };
+  const userId = req.user.id;
+
+  // Remove fields that shouldn't be updated directly
+  delete updates.id;
+  delete updates.createdAt;
+  delete updates.createdBy;
+
+  const existing = await prisma.user.findUnique({ where: { id } });
+  if (!existing) {
+    return next(new AppError("User not found", 404));
+  }
+
+  // Hash password if it's being updated
+  if (updates.password) {
+    updates.password = await bcrypt.hash(updates.password, 12);
+  }
+
+  // Only allow notes if provided
+  const updateData = { ...updates };
+  if (typeof updates.notes === "undefined") {
+    delete updateData.notes;
+  }
+
+  const updatedUser = await prisma.user.update({
+    where: { id },
+    data: {
+      ...updateData,
+      updatedBy: userId,
+      updatedAt: new Date(),
+    },
+    select: {
+      id: true,
+      email: true,
+      name: true,
+      employeeId: true,
+      role: true,
+      isActive: true,
+      updatedAt: true,
+      notes: true,
+    },
+  });
+
+  res.json({
+    message: "User updated successfully",
+    user: updatedUser,
+  });
+  await sendNotificationToUserSafe({
+    userId: updatedUser.id,
+    title: "Profile Updated",
+    body: `Your profile was updated successfully.`,
+  });
+});
+
+const deleteUser = catchAsync(async (req, res, next) => {
+  const { id } = req.params;
+  const userId = req.user.id;
+
+  const existing = await prisma.user.findUnique({ where: { id } });
+  if (!existing) {
+    return next(new AppError("User not found", 404));
+  }
+
+  await prisma.user.update({
+    where: { id },
+    data: {
+      isDeleted: true,
+      isActive: false,
+      updatedBy: userId,
+      updatedAt: new Date(),
+    },
+  });
+
+  res.json({
+    message: "User deleted successfully",
+  });
+  await sendNotificationToUserSafe({
+    userId: id,
+    title: "Account Deleted",
+    body: `Your account has been deleted.`,
+  });
+});
+
+const activateUser = catchAsync(async (req, res, next) => {
+  const { id } = req.params;
+  const userId = req.user.id;
+
+  const existing = await prisma.user.findUnique({ where: { id } });
+  if (!existing) {
+    return next(new AppError("User not found", 404));
+  }
+
+  const updatedUser = await prisma.user.update({
+    where: { id },
+    data: {
+      isActive: true,
+      updatedBy: userId,
+      updatedAt: new Date(),
+    },
+    select: {
+      id: true,
+      email: true,
+      name: true,
+      employeeId: true,
+      role: true,
+      isActive: true,
+      updatedAt: true,
+    },
+  });
+
+  res.json({
+    message: "User activated successfully",
+    user: updatedUser,
+  });
+  await sendNotificationToUserSafe({
+    userId: updatedUser.id,
+    title: "Account Activated",
+    body: `Your account has been activated.`,
+  });
+});
+
+const deactivateUser = catchAsync(async (req, res, next) => {
+  const { id } = req.params;
+  const userId = req.user.id;
+
+  const existing = await prisma.user.findUnique({ where: { id } });
+  if (!existing) {
+    return next(new AppError("User not found", 404));
+  }
+
+  const updatedUser = await prisma.user.update({
+    where: { id },
+    data: {
+      isActive: false,
+      updatedBy: userId,
+      updatedAt: new Date(),
+    },
+    select: {
+      id: true,
+      email: true,
+      name: true,
+      employeeId: true,
+      role: true,
+      isActive: true,
+      updatedAt: true,
+    },
+  });
+
+  res.json({
+    message: "User deactivated successfully",
+    user: updatedUser,
+  });
+  await sendNotificationToUserSafe({
+    userId: updatedUser.id,
+    title: "Account Deactivated",
+    body: `Your account has been deactivated.`,
+  });
+});
+
+// Controller: Request password reset (send OTP to email)
+const requestPasswordReset = catchAsync(async (req, res, next) => {
+  const { email } = req.body;
+  if (!email) {
+    return next(new AppError("Email is required", 400));
+  }
+
+  // Find user by email
+  const user = await prisma.user.findUnique({ where: { email } });
+  if (!user) {
+    return next(new AppError("User not found", 404));
+  }
+
+  if (user.isDeleted) {
+    return next(new AppError("User account has been deleted", 404));
+  }
+
+  if (!user.isActive) {
+    return next(new AppError("User account is inactive", 400));
+  }
+
+  // Generate OTP (6 digits)
+  const otp = generateOTP();
+
+  // Store OTP in database with 15 minutes expiry
+  await storeOTP(email, otp, 15);
+
+  // Send OTP email
+  try {
+    const emailer = new Email();
+    await emailer.send({
+      to: email,
+      subject: "Password Reset OTP",
+      template: "password-reset-otp",
+      data: { name: user.name, otp },
+    });
+  } catch (err) {
+    console.error("Failed to send OTP email:", err);
+    return next(new AppError("Failed to send OTP email", 500));
+  }
+
+  res.status(200).json({
+    status: "success",
+    message: `OTP sent to ${email}. Valid for 15 minutes.`,
+  });
+});
+
+// Controller: Verify OTP and generate reset token
+const verifyOTPAndGenerateToken = catchAsync(async (req, res, next) => {
+  const { email, otp } = req.body;
+
+  if (!email || !otp) {
+    return next(new AppError("Email and OTP are required", 400));
+  }
+
+  // Validate OTP format
+  if (!validateOTPFormat(otp)) {
+    return next(new AppError("Invalid OTP format. OTP must be 6 digits.", 400));
+  }
+
+  // Find user by email
+  const user = await prisma.user.findUnique({ where: { email } });
+  if (!user) {
+    return next(new AppError("User not found", 404));
+  }
+
+  if (user.isDeleted) {
+    return next(new AppError("User account has been deleted", 404));
+  }
+
+  if (!user.isActive) {
+    return next(new AppError("User account is inactive", 400));
+  }
+
+  // Validate OTP using database
+  const isOTPValidResult = await isOTPValid(email, otp);
+  if (!isOTPValidResult) {
+    await incrementOTPAttempts(email);
+    return next(
+      new AppError(
+        "Invalid OTP or OTP expired. Please try again or request a new OTP.",
+        400
+      )
+    );
+  }
+
+  // Mark OTP as used
+  await markOTPAsUsed(email);
+
+  // Generate reset token (valid for 15 minutes)
+  const resetToken = jwt.sign(
+    { userId: user.id, email: user.email },
+    process.env.JWT_SECRET as string,
+    { expiresIn: "15m" }
+  );
+
+  res.status(200).json({
+    status: "success",
+    message: "OTP verified successfully. You can now reset your password.",
+    resetToken,
+  });
+});
+
+// Controller: Reset password with token
+const resetPasswordWithToken = catchAsync(async (req, res, next) => {
+  const { resetToken } = req.params;
+  const { newPassword } = req.body;
+
+  if (!resetToken || !newPassword) {
+    return next(new AppError("Reset token and new password are required", 400));
+  }
+
+  // Validate password strength
+  const passwordValidation = validatePasswordStrength(newPassword);
+  if (!passwordValidation.isValid) {
+    return next(
+      new AppError(
+        `Password validation failed: ${passwordValidation.errors.join(", ")}`,
+        400
+      )
+    );
+  }
+
+  try {
+    // Verify reset token
+    const decoded = jwt.verify(
+      resetToken,
+      process.env.JWT_SECRET as string
+    ) as {
+      userId: string;
+      email: string;
+    };
+
+    // Find user by ID
+    const user = await prisma.user.findUnique({
+      where: { id: decoded.userId },
+    });
+    if (!user) {
+      return next(new AppError("User not found", 404));
+    }
+
+    if (user.isDeleted) {
+      return next(new AppError("User account has been deleted", 404));
+    }
+
+    if (!user.isActive) {
+      return next(new AppError("User account is inactive", 400));
+    }
+
+    // Verify email matches
+    if (user.email !== decoded.email) {
+      return next(new AppError("Invalid reset token", 400));
+    }
+
+    // Hash the new password
+    const hashedPassword = await bcrypt.hash(newPassword, 12);
+
+    // Update user password
+    await prisma.user.update({
+      where: { id: user.id },
+      data: {
+        password: hashedPassword,
+        updatedAt: new Date(),
+      },
+    });
+
+    // Send success email
+    try {
+      const emailer = new Email();
+      await emailer.send({
+        to: user.email,
+        subject: "Password Reset Successful",
+        template: "password-reset-success",
+        data: { name: user.name },
+      });
+    } catch (err) {
+      console.error("Failed to send password reset success email:", err);
+      // Don't fail the request if email fails
+    }
+
+    res.status(200).json({
+      status: "success",
+      message:
+        "Password reset successfully. You can now login with your new password.",
+    });
+  } catch (error) {
+    return next(new AppError("Invalid or expired reset token", 400));
+  }
+});
+
+// Save device token for notifications
+export const saveDeviceToken = catchAsync(async (req, res, next) => {
+  const userId = req.user.id;
+  const { token, platform } = req.body;
+  if (!token || !platform) {
+    return next(new AppError("Token and platform are required", 400));
+  }
+  // Upsert device token
+  await prisma.deviceToken.upsert({
+    where: { token },
+    update: { platform, userId },
+    create: { token, platform, userId },
+  });
+  res.json({ message: "Device token saved" });
+});
+
+// Remove device token (e.g., on logout)
+export const removeDeviceToken = catchAsync(async (req, res, next) => {
+  const userId = req.user.id;
+  const { token } = req.body;
+  if (!token) {
+    return next(new AppError("Token is required", 400));
+  }
+  await prisma.deviceToken.deleteMany({ where: { token, userId } });
+  res.json({ message: "Device token removed" });
+});
+
+// Change user role (Admin only)
+const changeUserRole = catchAsync(async (req, res, next) => {
+  const { id } = req.params;
+  const { newRole } = req.body;
+  const adminId = req.user.id;
+
+  // Check if current user is admin
+  if (req.user.role !== "ADMIN") {
+    return next(new AppError("Only admins can change user roles", 403));
+  }
+
+  if (!newRole) {
+    return next(new AppError("New role is required", 400));
+  }
+
+  // Validate role
+  const validRoles = ["ADMIN", "USER", "MANAGER", "MODERATOR"];
+  if (!validRoles.includes(newRole)) {
+    return next(new AppError("Invalid role", 400));
+  }
+
+  // Find the user to be updated
+  const user = await prisma.user.findUnique({
+    where: { id },
+    select: {
+      id: true,
+      email: true,
+      name: true,
+      role: true,
+      isActive: true,
+      isDeleted: true,
+    },
+  });
+
+  if (!user) {
+    return next(new AppError("User not found", 404));
+  }
+
+  if (user.isDeleted) {
+    return next(new AppError("Cannot change role of deleted user", 400));
+  }
+
+  if (!user.isActive) {
+    return next(new AppError("Cannot change role of inactive user", 400));
+  }
+
+  // Prevent admin from changing their own role
+  if (user.id === adminId) {
+    return next(new AppError("Cannot change your own role", 400));
+  }
+
+  // If role is not changing, return no changes needed
+  if (user.role === newRole) {
+    return res.json({
+      message: "No changes needed",
+      user,
+    });
+  }
+
+  // Update user role
+  const updatedUser = await prisma.user.update({
+    where: { id },
+    data: {
+      role: newRole as any, // Type assertion for Prisma enum
+      updatedBy: adminId,
+      updatedAt: new Date(),
+    },
+    select: {
+      id: true,
+      email: true,
+      name: true,
+      role: true,
+      isActive: true,
+      updatedAt: true,
+    },
+  });
+
+  // Send notification to user about role change
+  await sendNotificationToUserSafe({
+    userId: id,
+    title: "Role Changed",
+    body: `Your role has been changed to ${newRole}.`,
+  });
+
+  res.json({
+    message: "User role changed successfully.",
+    user: updatedUser,
+  });
+});
+
+export {
+  registerUser,
+  loginUser,
+  changePassword,
+  getUsers,
+  getUserById,
+  updateUser,
+  deleteUser,
+  activateUser,
+  deactivateUser,
+  requestPasswordReset,
+  verifyOTPAndGenerateToken,
+  resetPasswordWithToken,
+  changeUserRole,
+};
