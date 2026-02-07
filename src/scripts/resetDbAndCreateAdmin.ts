@@ -3,25 +3,24 @@ import bcrypt from 'bcryptjs';
 import prisma from '../utils/prisma';
 
 async function main() {
-  // Reset database - delete all data in correct order
-  await prisma.deviceToken.deleteMany({});
-  await prisma.auditLog.deleteMany({});
+  // Reset database - delete all data in correct order (only models that exist in schema)
   await prisma.oTP.deleteMany({});
+  await prisma.notification.deleteMany({});
+  await prisma.aIInsight.deleteMany({});
+  await prisma.subscription.deleteMany({});
+  await prisma.adminMetric.deleteMany({});
   await prisma.user.deleteMany({});
 
   // Create admin user
   const adminEmail = 'admin@example.com';
-  const adminPassword = bcrypt.hashSync('admin123', 10);
-  
+  const adminPasswordHash = bcrypt.hashSync('admin123', 10);
+
   await prisma.user.create({
     data: {
-      name: 'Admin User',
       email: adminEmail,
-      password: adminPassword,
-      employeeId: 'EMP-AD-1',
+      passwordHash: adminPasswordHash,
+      fullName: 'Admin User',
       role: UserRole.ADMIN,
-      isActive: true,
-      isDeleted: false,
     },
   });
 

@@ -6,7 +6,7 @@ import { setupSwagger } from "./swagger";
 import cors from "cors";
 import globalErrorHandler from "./utils/globalErrorHandler";
 import AppError from "./utils/appError";
-import path from "path";
+import { ensureDefaultAdmin } from "./utils/ensureDefaultAdmin";
 
 dotenv.config();
 const app = express();
@@ -28,9 +28,16 @@ app.all("*", (req, _res, next) => {
   next(new AppError(`Can't find ${req.originalUrl} on this server`, 404));
 });
 
-
 app.use(globalErrorHandler);
 
-app.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
-});
+ensureDefaultAdmin()
+  .then(() => {
+    app.listen(PORT, () => {
+      console.log(`Server running on port ${PORT}`);
+      console.log(`Default admin login: ashrafqurratulain@gmail.com / Admin@123`);
+    });
+  })
+  .catch((err) => {
+    console.error("Failed to ensure default admin:", err);
+    process.exit(1);
+  });

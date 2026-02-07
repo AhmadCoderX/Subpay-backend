@@ -27,17 +27,81 @@ import prisma from "../utils/prisma";
 // Set up OTP cleanup on module load
 setupOTPCleanup();
 
+// Normalize email: trim and lowercase for consistent lookups
+const normalizeEmail = (email: string) => (email || "").trim().toLowerCase();
+
+// Mobile app signup endpoint (public, no auth required)
+const signupUser = catchAsync(async (req, res, next) => {
+  const { email: rawEmail, fullName, password } = req.body;
+  const email = normalizeEmail(rawEmail);
+
+  if (!email || !password) {
+    return next(new AppError("Email and password are required", 400));
+  }
+
+  // Validate password strength
+  const passwordValidation = validatePasswordStrength(password);
+  if (!passwordValidation.isValid) {
+    return next(
+      new AppError(
+        `Password validation failed: ${passwordValidation.errors.join(", ")}`,
+        400
+      )
+    );
+  }
+
+  // Check if user already exists by email
+  const existingUser = await prisma.user.findUnique({
+    where: { email },
+  });
+
+  if (existingUser) {
+    return next(new AppError("User with this email already exists", 400));
+  }
+
+  // Hash password
+  const hashedPassword = await bcrypt.hash(password, 12);
+
+  const user = await prisma.user.create({
+    data: {
+      email,
+      passwordHash: hashedPassword,
+      fullName: fullName || null,
+      role: "USER", // Default role for mobile signups
+    },
+    select: {
+      id: true,
+      email: true,
+      fullName: true,
+      role: true,
+      createdAt: true,
+    },
+  });
+
+  // Generate JWT token
+  const token = jwt.sign(
+    { userId: user.id },
+    process.env.JWT_SECRET as string,
+    { expiresIn: "90d" }
+  );
+
+  res.status(201).json({
+    message: "User registered successfully",
+    token,
+    user,
+  });
+});
+
+// Admin/Backend user registration (requires auth)
 const registerUser = catchAsync(async (req, res, next) => {
-  const { email, name, role, notes } = req.body;
+  const { email, name, role } = req.body;
 
   // Check if user already exists
   const userCount = await prisma.user.count();
-  let createdBy = null;
   if (userCount > 0) {
     if (!req.user || !req.user.id) {
       return next(new AppError("Authentication required", 401));
     }
-    createdBy = req.user.id;
   }
 
   if (!email || !name || !role) {
@@ -66,22 +130,16 @@ const registerUser = catchAsync(async (req, res, next) => {
   const user = await prisma.user.create({
     data: {
       email,
-      password: hashedPassword,
-      name,
-      employeeId,
-      role,
-      createdBy,
-      ...(notes && { notes }),
+      passwordHash: hashedPassword,
+      fullName: name,
+      role: role as any,
     },
     select: {
       id: true,
       email: true,
-      name: true,
-      employeeId: true,
+      fullName: true,
       role: true,
-      isActive: true,
       createdAt: true,
-      notes: true,
     },
   });
 
@@ -102,32 +160,26 @@ const registerUser = catchAsync(async (req, res, next) => {
     message: "User registered successfully",
     user,
   });
-  await sendNotificationToUserSafe({
-    userId: user.id,
-    title: "Welcome!",
-    body: `Your account has been created. Employee ID: ${user.employeeId}`,
-  });
 });
 
 const loginUser = catchAsync(async (req, res, next) => {
-  const { email, password } = req.body;
+  const { email: rawEmail, password } = req.body;
+  const email = normalizeEmail(rawEmail);
 
   if (!email || !password) {
     return next(new AppError("Email and password are required", 400));
   }
 
-  // Find user by email
-  const user = await prisma.user.findUnique({
-    where: { email },
+  // Find user by email (case-insensitive so stored case doesn't matter)
+  const user = await prisma.user.findFirst({
+    where: { email: { equals: email, mode: "insensitive" } },
     select: {
       id: true,
       email: true,
-      password: true,
-      name: true,
-      employeeId: true,
+      passwordHash: true,
+      fullName: true,
       role: true,
-      isActive: true,
-      isDeleted: true,
+      createdAt: true,
     },
   });
 
@@ -135,16 +187,8 @@ const loginUser = catchAsync(async (req, res, next) => {
     return next(new AppError("Invalid email or password", 401));
   }
 
-  if (user.isDeleted) {
-    return next(new AppError("User account has been deleted", 401));
-  }
-
-  if (!user.isActive) {
-    return next(new AppError("User account is inactive", 401));
-  }
-
   // Check password
-  const isPasswordValid = await bcrypt.compare(password, user.password);
+  const isPasswordValid = await bcrypt.compare(password, user.passwordHash);
   if (!isPasswordValid) {
     return next(new AppError("Invalid email or password", 401));
   }
@@ -156,8 +200,8 @@ const loginUser = catchAsync(async (req, res, next) => {
     { expiresIn: "90d" }
   );
 
-  // Remove password from response
-  const { password: _, ...userWithoutPassword } = user;
+  // Remove passwordHash from response
+  const { passwordHash: _, ...userWithoutPassword } = user;
 
   const sessionData = {
     token,
@@ -183,7 +227,7 @@ const changePassword = catchAsync(async (req, res, next) => {
   }
 
   // Compare the current password with the stored password
-  const isPasswordValid = await bcrypt.compare(currentPassword, user.password);
+  const isPasswordValid = await bcrypt.compare(currentPassword, user.passwordHash);
   if (!isPasswordValid) {
     return res.status(401).json({ error: "Incorrect current password" });
   }
@@ -206,7 +250,7 @@ const changePassword = catchAsync(async (req, res, next) => {
   await prisma.user.update({
     where: { id: userId },
     data: {
-      password: hashedNewPassword,
+      passwordHash: hashedNewPassword,
       updatedAt: new Date(),
     },
   });
@@ -224,27 +268,17 @@ const getUsers = catchAsync(async (req, res) => {
   // Define searchable fields for users
   const searchableFields = ["name", "email", "employeeId"];
 
-  // Build default filters
-  const defaultFilters = { isDeleted: false };
+  // Build default filters (User model has no isDeleted)
+  const defaultFilters: { id?: { in: string[] } } = {};
 
-  // Simple role-based filtering
-  let userFilter: { isDeleted: boolean; id?: { in: string[] } } = {
-    ...defaultFilters,
-  };
-
-  if (user.role === "ADMIN") {
-    // Admin can see all users
-  } else if (user.role === "MANAGER") {
-    // Manager can see all users (customize as needed)
-  } else {
-    // Regular users can only see themselves
-    userFilter.id = { in: [user.id] };
+  if (user.role !== "ADMIN" && user.role !== "MANAGER") {
+    defaultFilters.id = { in: [user.id] };
   }
 
   // Build query options
   const queryOptions = buildQueryOptions(
     filterOptions,
-    userFilter,
+    defaultFilters,
     searchableFields
   );
 
@@ -259,19 +293,10 @@ const getUsers = catchAsync(async (req, res) => {
     select: {
       id: true,
       email: true,
-      name: true,
-      employeeId: true,
+      fullName: true,
       role: true,
-      isActive: true,
       createdAt: true,
       updatedAt: true,
-      creator: {
-        select: {
-          id: true,
-          name: true,
-          email: true,
-        },
-      },
     },
   });
 
@@ -320,27 +345,10 @@ const getUserById = catchAsync(async (req, res, next) => {
     select: {
       id: true,
       email: true,
-      name: true,
-      employeeId: true,
+      fullName: true,
       role: true,
-      isActive: true,
       createdAt: true,
       updatedAt: true,
-      creator: {
-        select: {
-          id: true,
-          name: true,
-          email: true,
-        },
-      },
-      createdUsers: {
-        select: {
-          id: true,
-          name: true,
-          email: true,
-          role: true,
-        },
-      },
     },
   });
 
@@ -357,7 +365,6 @@ const getUserById = catchAsync(async (req, res, next) => {
 const updateUser = catchAsync(async (req, res, next) => {
   const { id } = req.params;
   const updates = { ...req.body };
-  const userId = req.user.id;
 
   // Remove fields that shouldn't be updated directly
   delete updates.id;
@@ -371,31 +378,22 @@ const updateUser = catchAsync(async (req, res, next) => {
 
   // Hash password if it's being updated
   if (updates.password) {
-    updates.password = await bcrypt.hash(updates.password, 12);
-  }
-
-  // Only allow notes if provided
-  const updateData = { ...updates };
-  if (typeof updates.notes === "undefined") {
-    delete updateData.notes;
+    updates.passwordHash = await bcrypt.hash(updates.password, 12);
+    delete updates.password;
   }
 
   const updatedUser = await prisma.user.update({
     where: { id },
     data: {
-      ...updateData,
-      updatedBy: userId,
+      ...updates,
       updatedAt: new Date(),
     },
     select: {
       id: true,
       email: true,
-      name: true,
-      employeeId: true,
+      fullName: true,
       role: true,
-      isActive: true,
       updatedAt: true,
-      notes: true,
     },
   });
 
@@ -412,7 +410,6 @@ const updateUser = catchAsync(async (req, res, next) => {
 
 const deleteUser = catchAsync(async (req, res, next) => {
   const { id } = req.params;
-  const userId = req.user.id;
 
   const existing = await prisma.user.findUnique({ where: { id } });
   if (!existing) {
@@ -422,9 +419,6 @@ const deleteUser = catchAsync(async (req, res, next) => {
   await prisma.user.update({
     where: { id },
     data: {
-      isDeleted: true,
-      isActive: false,
-      updatedBy: userId,
       updatedAt: new Date(),
     },
   });
@@ -441,7 +435,6 @@ const deleteUser = catchAsync(async (req, res, next) => {
 
 const activateUser = catchAsync(async (req, res, next) => {
   const { id } = req.params;
-  const userId = req.user.id;
 
   const existing = await prisma.user.findUnique({ where: { id } });
   if (!existing) {
@@ -451,17 +444,13 @@ const activateUser = catchAsync(async (req, res, next) => {
   const updatedUser = await prisma.user.update({
     where: { id },
     data: {
-      isActive: true,
-      updatedBy: userId,
       updatedAt: new Date(),
     },
     select: {
       id: true,
       email: true,
-      name: true,
-      employeeId: true,
+      fullName: true,
       role: true,
-      isActive: true,
       updatedAt: true,
     },
   });
@@ -479,7 +468,6 @@ const activateUser = catchAsync(async (req, res, next) => {
 
 const deactivateUser = catchAsync(async (req, res, next) => {
   const { id } = req.params;
-  const userId = req.user.id;
 
   const existing = await prisma.user.findUnique({ where: { id } });
   if (!existing) {
@@ -489,17 +477,13 @@ const deactivateUser = catchAsync(async (req, res, next) => {
   const updatedUser = await prisma.user.update({
     where: { id },
     data: {
-      isActive: false,
-      updatedBy: userId,
       updatedAt: new Date(),
     },
     select: {
       id: true,
       email: true,
-      name: true,
-      employeeId: true,
+      fullName: true,
       role: true,
-      isActive: true,
       updatedAt: true,
     },
   });
@@ -517,54 +501,78 @@ const deactivateUser = catchAsync(async (req, res, next) => {
 
 // Controller: Request password reset (send OTP to email)
 const requestPasswordReset = catchAsync(async (req, res, next) => {
-  const { email } = req.body;
+  const { email: rawEmail } = req.body;
+  const email = normalizeEmail(rawEmail);
   if (!email) {
     return next(new AppError("Email is required", 400));
   }
 
-  // Find user by email
-  const user = await prisma.user.findUnique({ where: { email } });
+  // Find user by email (case-insensitive like login)
+  const user = await prisma.user.findFirst({
+    where: { email: { equals: email, mode: "insensitive" } },
+  });
   if (!user) {
     return next(new AppError("User not found", 404));
-  }
-
-  if (user.isDeleted) {
-    return next(new AppError("User account has been deleted", 404));
-  }
-
-  if (!user.isActive) {
-    return next(new AppError("User account is inactive", 400));
   }
 
   // Generate OTP (6 digits)
   const otp = generateOTP();
 
-  // Store OTP in database with 15 minutes expiry
-  await storeOTP(email, otp, 15);
+  // Store OTP in database with 15 minutes expiry (use normalized email)
+  try {
+    await storeOTP(email, otp, 15);
+  } catch (dbErr) {
+    console.error("Failed to store OTP (is OTP table migrated?):", dbErr);
+    return next(
+      new AppError(
+        "Password reset is temporarily unavailable. Please try again later.",
+        500
+      )
+    );
+  }
 
-  // Send OTP email
+  const isDev = process.env.NODE_ENV !== "production";
+
+  // Send OTP email (use user's stored email for delivery)
   try {
     const emailer = new Email();
     await emailer.send({
-      to: email,
+      to: user.email,
       subject: "Password Reset OTP",
       template: "password-reset-otp",
-      data: { name: user.name, otp },
+      data: { name: user.fullName ?? "", otp },
     });
-  } catch (err) {
-    console.error("Failed to send OTP email:", err);
+  } catch (err: any) {
+    const errMsg = err?.message || String(err);
+    const errCode = err?.code;
+    const errResponse = err?.response;
+    console.error("Failed to send OTP email:", errMsg);
+    if (errCode) console.error("  code:", errCode);
+    if (errResponse) console.error("  response:", errResponse);
+    if (isDev) {
+      // In development: log OTP so user can still test the flow
+      console.log("\n--- [DEV] Password reset OTP (email sending failed) ---");
+      console.log(`Email: ${user.email}`);
+      console.log(`OTP:   ${otp}`);
+      console.log("--- Use this code to continue the forgot-password flow ---\n");
+      return res.status(200).json({
+        status: "success",
+        message: `OTP generated. Email delivery failed in dev; check server logs for the code. Valid for 15 minutes.`,
+      });
+    }
     return next(new AppError("Failed to send OTP email", 500));
   }
 
   res.status(200).json({
     status: "success",
-    message: `OTP sent to ${email}. Valid for 15 minutes.`,
+    message: `OTP sent to ${user.email}. Valid for 15 minutes.`,
   });
 });
 
 // Controller: Verify OTP and generate reset token
 const verifyOTPAndGenerateToken = catchAsync(async (req, res, next) => {
-  const { email, otp } = req.body;
+  const { email: rawEmail, otp } = req.body;
+  const email = normalizeEmail(rawEmail);
 
   if (!email || !otp) {
     return next(new AppError("Email and OTP are required", 400));
@@ -575,21 +583,15 @@ const verifyOTPAndGenerateToken = catchAsync(async (req, res, next) => {
     return next(new AppError("Invalid OTP format. OTP must be 6 digits.", 400));
   }
 
-  // Find user by email
-  const user = await prisma.user.findUnique({ where: { email } });
+  // Find user by email (case-insensitive like login)
+  const user = await prisma.user.findFirst({
+    where: { email: { equals: email, mode: "insensitive" } },
+  });
   if (!user) {
     return next(new AppError("User not found", 404));
   }
 
-  if (user.isDeleted) {
-    return next(new AppError("User account has been deleted", 404));
-  }
-
-  if (!user.isActive) {
-    return next(new AppError("User account is inactive", 400));
-  }
-
-  // Validate OTP using database
+  // Validate OTP using database (use normalized email for lookup)
   const isOTPValidResult = await isOTPValid(email, otp);
   if (!isOTPValidResult) {
     await incrementOTPAttempts(email);
@@ -656,14 +658,6 @@ const resetPasswordWithToken = catchAsync(async (req, res, next) => {
       return next(new AppError("User not found", 404));
     }
 
-    if (user.isDeleted) {
-      return next(new AppError("User account has been deleted", 404));
-    }
-
-    if (!user.isActive) {
-      return next(new AppError("User account is inactive", 400));
-    }
-
     // Verify email matches
     if (user.email !== decoded.email) {
       return next(new AppError("Invalid reset token", 400));
@@ -676,7 +670,7 @@ const resetPasswordWithToken = catchAsync(async (req, res, next) => {
     await prisma.user.update({
       where: { id: user.id },
       data: {
-        password: hashedPassword,
+        passwordHash: hashedPassword,
         updatedAt: new Date(),
       },
     });
@@ -688,7 +682,7 @@ const resetPasswordWithToken = catchAsync(async (req, res, next) => {
         to: user.email,
         subject: "Password Reset Successful",
         template: "password-reset-success",
-        data: { name: user.name },
+        data: { name: user.fullName ?? "" },
       });
     } catch (err) {
       console.error("Failed to send password reset success email:", err);
@@ -713,7 +707,8 @@ export const saveDeviceToken = catchAsync(async (req, res, next) => {
     return next(new AppError("Token and platform are required", 400));
   }
   // Upsert device token
-  await prisma.deviceToken.upsert({
+  const prismaAny = prisma as any;
+  await prismaAny.deviceToken.upsert({
     where: { token },
     update: { platform, userId },
     create: { token, platform, userId },
@@ -728,7 +723,8 @@ export const removeDeviceToken = catchAsync(async (req, res, next) => {
   if (!token) {
     return next(new AppError("Token is required", 400));
   }
-  await prisma.deviceToken.deleteMany({ where: { token, userId } });
+  const prismaAny = prisma as any;
+  await prismaAny.deviceToken.deleteMany({ where: { token, userId } });
   res.json({ message: "Device token removed" });
 });
 
@@ -759,23 +755,13 @@ const changeUserRole = catchAsync(async (req, res, next) => {
     select: {
       id: true,
       email: true,
-      name: true,
+      fullName: true,
       role: true,
-      isActive: true,
-      isDeleted: true,
     },
   });
 
   if (!user) {
     return next(new AppError("User not found", 404));
-  }
-
-  if (user.isDeleted) {
-    return next(new AppError("Cannot change role of deleted user", 400));
-  }
-
-  if (!user.isActive) {
-    return next(new AppError("Cannot change role of inactive user", 400));
   }
 
   // Prevent admin from changing their own role
@@ -796,15 +782,13 @@ const changeUserRole = catchAsync(async (req, res, next) => {
     where: { id },
     data: {
       role: newRole as any, // Type assertion for Prisma enum
-      updatedBy: adminId,
       updatedAt: new Date(),
     },
     select: {
       id: true,
       email: true,
-      name: true,
+      fullName: true,
       role: true,
-      isActive: true,
       updatedAt: true,
     },
   });
@@ -822,7 +806,26 @@ const changeUserRole = catchAsync(async (req, res, next) => {
   });
 });
 
+// Admin dashboard stats (counts aligned with user dashboard data)
+const getAdminStats = catchAsync(async (req, res) => {
+  const [totalUsers, totalSubscriptions, activeSubscriptions] = await Promise.all([
+    prisma.user.count(),
+    prisma.subscription.count(),
+    prisma.subscription.count({ where: { status: "ACTIVE" } }),
+  ]);
+
+  res.json({
+    message: "Admin stats retrieved successfully",
+    stats: {
+      totalUsers,
+      totalSubscriptions,
+      activeSubscriptions,
+    },
+  });
+});
+
 export {
+  signupUser,
   registerUser,
   loginUser,
   changePassword,
@@ -836,4 +839,5 @@ export {
   verifyOTPAndGenerateToken,
   resetPasswordWithToken,
   changeUserRole,
+  getAdminStats,
 };

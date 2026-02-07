@@ -15,12 +15,12 @@
     "db:studio": "prisma studio",
     "db:reset": "prisma migrate reset",
     "db:seed": "ts-node src/scripts/seedDummyData.ts",
+    "db:seed-admin": "ts-node src/scripts/seedAdminUsers.ts",
     "db:reset-admin": "ts-node src/scripts/resetDbAndCreateAdmin.ts"
   },
   "pre-commit": [
     "ts.check",
-    "build",
-    "add-build"
+    "build"
   ],
   "keywords": ["nodejs", "express", "typescript", "prisma", "jwt", "auth", "starter", "template"],
   "author": "Ahmad Hassan (AhmadCoderX)",

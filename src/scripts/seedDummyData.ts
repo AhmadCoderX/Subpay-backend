@@ -9,45 +9,26 @@ async function main() {
     where: { email: adminEmail },
     update: {},
     create: {
-      name: 'Admin User',
       email: adminEmail,
-      password: bcrypt.hashSync('admin123', 10),
-      employeeId: 'EMP-AD-1',
+      passwordHash: bcrypt.hashSync('admin123', 10),
+      fullName: 'Admin User',
       role: UserRole.ADMIN,
-      isActive: true,
-      isDeleted: false,
     },
   });
   console.log('Admin:', admin.email);
 
-  // Create sample users for each role
+  // Create sample users (USER and ADMIN only per schema)
   const users = [
     {
-      name: 'Manager User',
-      email: 'manager@example.com',
-      password: 'manager123',
-      employeeId: 'EMP-MA-1',
-      role: UserRole.MANAGER,
-    },
-    {
-      name: 'Moderator User',
-      email: 'moderator@example.com',
-      password: 'moderator123',
-      employeeId: 'EMP-MO-1',
-      role: UserRole.MODERATOR,
-    },
-    {
-      name: 'Regular User 1',
+      fullName: 'Regular User 1',
       email: 'user1@example.com',
       password: 'user123',
-      employeeId: 'EMP-US-1',
       role: UserRole.USER,
     },
     {
-      name: 'Regular User 2',
+      fullName: 'Regular User 2',
       email: 'user2@example.com',
       password: 'user123',
-      employeeId: 'EMP-US-2',
       role: UserRole.USER,
     },
   ];
@@ -57,14 +38,10 @@ async function main() {
       where: { email: userData.email },
       update: {},
       create: {
-        name: userData.name,
         email: userData.email,
-        password: bcrypt.hashSync(userData.password, 10),
-        employeeId: userData.employeeId,
+        passwordHash: bcrypt.hashSync(userData.password, 10),
+        fullName: userData.fullName,
         role: userData.role,
-        isActive: true,
-        isDeleted: false,
-        createdBy: admin.id,
       },
     });
     console.log(`${userData.role}:`, user.email);
@@ -73,8 +50,6 @@ async function main() {
   console.log('\nSample users created successfully!');
   console.log('You can login with any of these accounts:');
   console.log('- admin@example.com / admin123');
-  console.log('- manager@example.com / manager123');
-  console.log('- moderator@example.com / moderator123');
   console.log('- user1@example.com / user123');
   console.log('- user2@example.com / user123');
 }

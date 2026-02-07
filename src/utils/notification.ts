@@ -1,5 +1,4 @@
 import { sendFirebaseNotification } from "./firebase";
-import prisma from "./prisma";
 
 export async function sendNotificationToUser({
   userId,
@@ -12,16 +11,11 @@ export async function sendNotificationToUser({
   body: string;
   data?: Record<string, string>;
 }) {
-  // Get all device tokens for the user
-  const tokens = await prisma.deviceToken.findMany({
-    where: { userId },
-    select: { token: true },
-  });
-  const tokenList = tokens.map((t) => t.token);
+  // DeviceToken model not in current schema; skip push until device tokens are added
+  const tokenList: string[] = [];
   if (tokenList.length === 0) {
     return { success: false, error: "No device tokens for user" };
   }
-  // Send notification
   return sendFirebaseNotification({ tokens: tokenList, title, body, data });
 }
 

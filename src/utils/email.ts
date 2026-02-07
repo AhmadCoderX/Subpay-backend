@@ -13,12 +13,19 @@ export class Email {
   private transporter: nodemailer.Transporter;
 
   constructor() {
+    const user = process.env.SMTP_USER || process.env.GMAIL_USER || "your_email@example.com";
+    const pass = process.env.SMTP_PASS || process.env.GMAIL_PASS || "your_app_password";
+    const host = process.env.SMTP_HOST || "smtp.gmail.com";
+    const port = parseInt(process.env.SMTP_PORT || "587", 10);
+    const secure = process.env.SMTP_SECURE === "true";
+
+    // Gmail: port 587 needs STARTTLS; port 465 uses implicit SSL
     this.transporter = nodemailer.createTransport({
-      service: "gmail",
-      auth: {
-        user: process.env.GMAIL_USER || "your_gmail@gmail.com",
-        pass: process.env.GMAIL_PASS || "your_gmail_app_password",
-      },
+      host,
+      port,
+      secure,
+      auth: { user, pass },
+      ...(port === 587 && !secure && { requireTLS: true }),
     });
   }
 
@@ -32,8 +39,9 @@ export class Email {
     // Render the template
     const html = await ejs.renderFile(templatePath, data);
     // Send the email
+    const from = process.env.SMTP_USER || process.env.GMAIL_USER || "noreply@example.com";
     const info = await this.transporter.sendMail({
-      from: process.env.GMAIL_USER || "your_gmail@gmail.com",
+      from: `Subpay <${from}>`,
       to,
       subject,
       html,

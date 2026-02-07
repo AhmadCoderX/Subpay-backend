@@ -1,22 +1,10 @@
 import prisma from "./prisma";
 
+// Generates a display "employee id" (e.g. for welcome emails). Not stored in DB; User has no employeeId in schema.
 export const generateEmployeeId = async (role: string): Promise<string> => {
   const prefix = `EMP-${role.substring(0, 2).toUpperCase()}`;
-  let nextNumber = 1;
-  let id: string;
-  let exists = true;
-
-  while (exists) {
-    id = `${prefix}-${nextNumber}`;
-    const user = await prisma.user.findUnique({ where: { employeeId: id } });
-    if (!user) {
-      exists = false;
-    } else {
-      nextNumber++;
-    }
-  }
-
-  return id!;
+  const count = await prisma.user.count();
+  return `${prefix}-${(count + 1).toString().padStart(3, "0")}`;
 };
 
 // Generic code generation utility

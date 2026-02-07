@@ -127,6 +127,20 @@ model Notification {
 }
 
 /* =========================
+   OTP (PASSWORD RESET)
+========================= */
+
+model OTP {
+  id        String   @id @default(uuid())
+  email     String   @unique
+  otp       String
+  attempts  Int      @default(0)
+  expiresAt DateTime
+  isUsed    Boolean  @default(false)
+  createdAt DateTime @default(now())
+}
+
+/* =========================
    ADMIN ANALYTICS (MINIMAL)
 ========================= */
 
